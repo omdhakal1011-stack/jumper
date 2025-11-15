@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>LODU — Fullscreen Vertical</title>
+  <style>
+    html,body{height:100%;margin:0}
+    body{display:flex;align-items:center;justify-content:center;background:linear-gradient(180deg,#111827 0%,#0b1220 100%);font-family:Arial,Helvetica,sans-serif}
+    .container{display:flex;flex-direction:column;align-items:center;gap:12px;width:100%;height:100%;position:relative}
+    .game-wrap{display:flex;align-items:center;justify-content:center;flex:1;width:100%;}
+    canvas{background:linear-gradient(180deg,#87CEEB,#E0F6FF);border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,0.5)}
+    .hud{position:absolute;top:10px;left:50%;transform:translateX(-50%);display:flex;gap:8px;align-items:center;padding:8px 12px;background:rgba(0,0,0,0.25);border-radius:999px}
+    .music-btn,.pause-btn{padding:10px;border-radius:8px;border:none;background:rgba(255,255,255,0.08);color:#fff;cursor:pointer;font-size:18px}
+    .title{color:#fff;font-weight:700;margin-left:12px}
+    @media (min-width:900px){ .game-wrap{justify-content:center} }
+    @media (max-width:520px){ .hud{left:8px;transform:none;flex-direction:row-reverse;border-radius:10px;padding:6px} .music-btn,.pause-btn{padding:12px;font-size:22px} }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="hud">
+      <button id="pause-toggle" class="pause-btn" aria-label="Pause">⏸</button>
+      <button id="music-toggle" class="music-btn" aria-label="Toggle music">🔇</button>
+      <div class="title">LODU — Fullscreen</div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <div style="color:#fff;font-size:14px">Score: <span id="score-display">0</span></div>
+      </div>
+    </div>
+
+    <div class="game-wrap">
+      <canvas id="gameCanvas" width="400" height="600" aria-label="LODU game"></canvas>
+    </div>
+  </div>
+
+  <script>
+    // Fullscreen vertical LODU — responsive and scaled to viewport height
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+
+    // Base design resolution (used to compute scale)
+    const BASE_W = 400, BASE_H = 600;
+
+    // Assets
+    const bgImg = new Image(); bgImg.src = 'background.png'; bgImg.onerror = ()=>{};
+    const birdImg = new Image(); birdImg.src = 'bird.png'; birdImg.onerror = ()=>{};
+    const pipeImg = new Image(); pipeImg.src = 'pipe.png'; pipeImg.onerror = ()=>{};
+    const groundImg = new Image(); groundImg.src = 'ground.png'; groundImg.onerror = ()=>{};
+
+    // Sounds
+    const jumpSound = new Audio('jump.mp3'); jumpSound.volume = 0.9; jumpSound.onerror = ()=>{};
+    const pointSound = new Audio('point.mp3'); pointSound.volume = 0.7; pointSound.onerror = ()=>{};
+    const gameOverSound = new Audio('gameover.mp3'); gameOverSound.volume = 0.85; gameOverSound.onerror = ()=>{};
+    const bgMusic = new Audio('bg-music.mp3'); bgMusic.loop = true; bgMusic.volume = 0.18; bgMusic.onerror = ()=>{};
+
+    let musicPlaying = false;
+    document.getElementById('music-toggle').addEventListener('click', e => { e.stopPropagation();
+      if (musicPlaying){ bgMusic.pause(); musicPlaying=false; document.getElementById('music-toggle').textContent='🔇'; }
+      else { bgMusic.play().catch(()=>{}); musicPlaying=true; document.getElementById('music-toggle').textContent='🔊'; }
+    });
+
+    // Game state (will be scaled)
+    let scale = 1;
+    let birdX, birdY, birdW, birdH;
+    let velocity, gravity, jumpPower;
+    let pipeWidth, pipeGap, pipeSpeed;
+    let pipes = [], score = 0, gameOver = false, gameStarted = false;
+    let hitPadding;
+    let paused = false;
+    let rafId = null;
+    let musicWasPlayingBeforePause = false;
+
+    function resizeCanvas() {
+      // Make canvas fill the viewport height (portrait). Limit width to a max for readability.
+      const vh = window.innerHeight;
+      const vw = window.innerWidth;
+      // Choose canvas height = viewport height minus HUD padding, width proportional
+      const desiredH = vh - 90; // leave space for HUD
+      // Keep same aspect ratio BASE_W/BASE_H
+      const desiredW = Math.round(desiredH * (BASE_W / BASE_H));
+      // If viewport is narrow, use full width and scale height accordingly
+      if (vw < desiredW) {
+        canvas.width = vw - 24; // small margin
+        canvas.height = Math.round(canvas.width * (BASE_H / BASE_W));
+      } else {
+        canvas.width = desiredW;
+        canvas.height = desiredH;
+      }
+
+      scale = canvas.height / BASE_H;
+      // Scale game parameters (bird base size increased 1.5x)
+      birdW = Math.round(68 * 1.5 * scale); birdH = Math.round(48 * 1.5 * scale);
+      birdX = Math.round(50 * scale); birdY = Math.round(250 * scale);
+      velocity = 0; gravity = 0.35 * scale; jumpPower = -8 * scale * 0.85; // reduce jump by 15%
+      pipeWidth = Math.round(60 * scale); pipeGap = Math.round(180 * scale); pipeSpeed = 2 * scale;
+      // Increase hitPadding to make the hitbox smaller, cap it proportionally to the larger bird
+      hitPadding = Math.min(Math.round(26 * 1.5 * scale), Math.max(2, Math.floor(birdW / 2) - 2));
+
+      // Reset game when resizing to avoid weird states
+      restartGame();
+    }
+
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    // Input
+    document.addEventListener('keydown', (e)=>{ if (e.code === 'Space') handleInput(); });
+    document.addEventListener('click', handleInput);
+    // Touch support for mobile
+    document.addEventListener('touchstart', (e)=>{
+      // If touch on pause or music buttons, let their handlers run
+      const t = e.target;
+      if (t && (t.id === 'pause-toggle' || t.id === 'music-toggle')) return;
+      handleInput();
+      e.preventDefault();
+    }, {passive:false});
+
+    // Pause button
+    document.getElementById('pause-toggle').addEventListener('click', (e)=>{ e.stopPropagation(); togglePause(); });
+
+    function handleInput(){
+      if (!gameStarted){ gameStarted=true; tryPlayMusic(); gameLoop(); return; }
+      if (gameOver){ restartGame(); return; }
+      velocity = jumpPower; playSound('jump');
+    }
+
+    function tryPlayMusic(){ if (!musicPlaying && bgMusic.src) { bgMusic.play().then(()=>{ musicPlaying=true; document.getElementById('music-toggle').textContent='🔊'; }).catch(()=>{}); } }
+
+    function togglePause(){
+      if (!gameStarted) return; // can't pause if not started
+      paused = !paused;
+      const btn = document.getElementById('pause-toggle');
+      if (paused){
+        // stop game loop
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = null;
+        // pause music if playing
+        if (musicPlaying){ bgMusic.pause(); musicWasPlayingBeforePause = true; musicPlaying = false; document.getElementById('music-toggle').textContent='🔇'; }
+        btn.textContent = '▶';
+        // draw paused overlay
+        ctx.fillStyle='rgba(0,0,0,0.4)'; ctx.fillRect(0,0,canvas.width,canvas.height);
+        ctx.fillStyle='white'; ctx.textAlign='center'; ctx.font = Math.max(24, 36*scale) + 'px Arial'; ctx.fillText('PAUSED', canvas.width/2, canvas.height/2);
+      } else {
+        // resume
+        btn.textContent = '⏸';
+        if (musicWasPlayingBeforePause){ bgMusic.play().then(()=>{ musicPlaying=true; document.getElementById('music-toggle').textContent='🔊'; }).catch(()=>{}); musicWasPlayingBeforePause = false; }
+        // continue loop
+        if (!gameOver) { rafId = requestAnimationFrame(gameLoop); }
+      }
+    }
+
+    function addPipe(){
+      const minTop = Math.round(60 * scale);
+      const maxTop = canvas.height - pipeGap - Math.round(60 * scale) - 50; // leave ground height
+      const top = Math.max(minTop, Math.floor(Math.random() * (maxTop - minTop + 1) + minTop));
+      pipes.push({ x: canvas.width, top: top, scored: false });
+    }
+
+    // play sound via fresh instance
+    function playSound(name){ try{
+      if (name === 'jump' && jumpSound.src){ const s = new Audio(jumpSound.src); s.volume = jumpSound.volume; s.playbackRate = 1.25; s.play().catch(()=>{}); }
+      if (name === 'point' && pointSound.src){ const s = new Audio(pointSound.src); s.volume = pointSound.volume; s.play().catch(()=>{}); }
+      if (name === 'gameover' && gameOverSound.src){ const s = new Audio(gameOverSound.src); s.volume = gameOverSound.volume; s.play().catch(()=>{}); }
+    }catch(e){} }
+
+    function checkCollision(pipe){
+      const birdLeft = birdX + hitPadding;
+      const birdRight = birdX + birdW - hitPadding;
+      const birdTop = birdY + hitPadding;
+      const birdBottom = birdY + birdH - hitPadding;
+
+      const pipeLeft = pipe.x;
+      const pipeRight = pipe.x + pipeWidth;
+      const pipeTop = pipe.top;
+      const pipeBottom = pipe.top + pipeGap;
+
+      const hitPipe = birdRight > pipeLeft && birdLeft < pipeRight && (birdTop < pipeTop || birdBottom > pipeBottom);
+      const hitGround = birdBottom >= canvas.height - 50 || birdTop <= 0;
+      return hitPipe || hitGround;
+    }
+
+    function restartGame(){
+      birdY = Math.round(250 * scale);
+      velocity = 0; pipes = []; score = 0; gameOver = false; gameStarted = false;
+      document.getElementById('score-display').textContent = score;
+      drawStartScreen();
+    }
+
+    function drawStartScreen(){
+      if (bgImg.complete) ctx.drawImage(bgImg,0,0,canvas.width,canvas.height); else ctx.fillStyle='#87CEEB', ctx.fillRect(0,0,canvas.width,canvas.height);
+      if (birdImg.complete) ctx.drawImage(birdImg,birdX,birdY,birdW,birdH);
+      // ground
+      if (groundImg.complete) ctx.drawImage(groundImg,0,canvas.height-50,canvas.width,50);
+      // overlay text
+      ctx.fillStyle='rgba(0,0,0,0.35)'; ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.fillStyle='white'; ctx.textAlign='center'; ctx.font = Math.max(20, 32*scale) + 'px Arial';
+      ctx.fillText('LODU', canvas.width/2, 120*scale);
+      ctx.font = Math.max(12, 18*scale) + 'px Arial'; ctx.fillText('Press SPACE or Click to Start', canvas.width/2, canvas.height/2);
+    }
+
+    function gameLoop(){
+      if (gameOver) return;
+      velocity += gravity; birdY += velocity;
+
+      // draw background
+      if (bgImg.complete) ctx.drawImage(bgImg,0,0,canvas.width,canvas.height); else ctx.clearRect(0,0,canvas.width,canvas.height);
+
+      // bird
+      if (birdImg.complete) ctx.drawImage(birdImg,birdX,birdY,birdW,birdH); else { ctx.fillStyle='yellow'; ctx.fillRect(birdX,birdY,birdW,birdH); }
+
+      // pipes
+      for (let i=0;i<pipes.length;i++){
+        const p = pipes[i]; p.x -= pipeSpeed;
+        // top pipe
+        if (pipeImg.complete) ctx.drawImage(pipeImg, p.x, p.top - 300*scale, pipeWidth, 300*scale);
+        else { ctx.fillStyle='green'; ctx.fillRect(p.x,0,pipeWidth,p.top); }
+        // bottom pipe
+        if (pipeImg.complete) ctx.drawImage(pipeImg, p.x, p.top + pipeGap, pipeWidth, 300*scale);
+        else { ctx.fillStyle='green'; ctx.fillRect(p.x, p.top+pipeGap, pipeWidth, canvas.height - (p.top+pipeGap)); }
+
+        if (p.x + pipeWidth > 0 && p.x < canvas.width) {
+          if (checkCollision(p)) { gameOver = true; playSound('gameover'); }
+        }
+
+        if (!p.scored && p.x + pipeWidth < birdX) { score++; p.scored = true; document.getElementById('score-display').textContent = score; playSound('point'); }
+      }
+
+      if (pipes.length === 0 || pipes[pipes.length-1].x < canvas.width - (320*scale)) addPipe();
+      pipes = pipes.filter(p => p.x + pipeWidth > -50);
+
+      // ground
+      if (groundImg.complete) ctx.drawImage(groundImg,0,canvas.height-50,canvas.width,50);
+
+      if (!gameOver) requestAnimationFrame(gameLoop);
+      else {
+        ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(0,0,canvas.width,canvas.height);
+        ctx.fillStyle='white'; ctx.textAlign='center'; ctx.font = Math.max(24, 40*scale) + 'px Arial';
+        ctx.fillText('FAILED', canvas.width/2, canvas.height/2 - 20*scale);
+        ctx.font = Math.max(14, 20*scale) + 'px Arial'; ctx.fillText('Score: '+score, canvas.width/2, canvas.height/2 + 20*scale);
+        ctx.font = Math.max(12, 16*scale) + 'px Arial'; ctx.fillText('Press SPACE or Click to Restart', canvas.width/2, canvas.height/2 + 60*scale);
+      }
+    }
+
+    // initialize
+    resizeCanvas();
+  </script>
+</body>
+</html>
